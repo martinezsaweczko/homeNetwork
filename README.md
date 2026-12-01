@@ -42,7 +42,7 @@ Pending:
 
 ## Live Topology Snapshot (Latest Router Exports)
 
-Source: `config/sanitized/*-20261201-210433.sanitized.rsc`
+Source: `config/sanitized/*-20261201-221212.sanitized.rsc`
 
 ```mermaid
 flowchart TB
@@ -288,6 +288,15 @@ flowchart TD
 - **Backend:** DHCP reservations removed for `172.26.20.249` (server) and `172.26.20.250` (Fedora).
 - **Backend:** `172.26.20.246` reservation has a new client-id, and its comment is corrected to `k8s3`.
 
+### 2026-12-01 22:12:12 (local time)
+**File:** `isp-20261201-221212.sanitized.rsc` / `backend-20261201-221212.sanitized.rsc`
+
+**Changes since 21:04:33:**
+- **ISP:** NordVPN added (WireGuard `nordvpn`, routing table `via-nordvpn`, firewall, NAT, mangle and sync scripts). See [NordVPN on the ISP Router](#nordvpn-on-the-isp-router-step-by-step-guide).
+- **ISP:** DHCP reservation added for `172.26.0.35` (Apple TV).
+- **Backend:** No configuration changes.
+- The IPTV hostname and `client-id` values were masked by hand in these two files.
+
 ---
 
 ## WireGuard VPN
@@ -410,6 +419,360 @@ The K8s cluster (nodes `172.26.20.248`, `.247`, `.246`) advertises its LoadBalan
 /routing bgp session print
 /ip route print detail where dst-address in 172.26.20.32/27
 ```
+
+---
+
+## NordVPN on the ISP Router (step-by-step guide)
+
+This section explains, without assuming networking knowledge, how NordVPN was set up on the ISP router (`172.26.0.1`) on 2026-12-01, what every command does, and how to use it.
+
+> **Privacy:** this repository is public. Private keys, the IPTV hostname and device identifiers are replaced with placeholders such as `<NORDVPN_PRIVATE_KEY>` and `<IPTV_HOSTNAME>`. Never commit the real values.
+
+### What it does, in plain words
+
+Normally everything at home leaves through one door, the **Digi** connection. NordVPN adds a second door: an encrypted **tunnel** to a server in Zurich, so websites see a visitor from Switzerland.
+
+The router decides which door each device uses:
+
+| Who | VPN **on** | VPN **off** |
+|-----|------------|-------------|
+| Laptop `172.26.0.23` | All internet traffic via Zurich | Digi |
+| Apple TV `172.26.0.35` | All internet traffic via Zurich | Digi |
+| Any other device | Only the IPTV site via Zurich | Digi |
+| Traffic inside the house (`172.26.x.x`) | Direct | Direct |
+
+```mermaid
+flowchart LR
+    D["Laptop / Apple TV"] --> R{"ISP router:<br/>is nordvpn on?"}
+    O["Other devices"] --> R
+    R -->|"on: chosen devices,<br/>or the IPTV site"| T["NordVPN tunnel<br/>Zurich"]
+    R -->|"everything else,<br/>or VPN off"| G["Digi"]
+    T --> I[Internet]
+    G --> I
+```
+
+### Everyday use
+
+1. **Stop the video** that is playing.
+2. Turn the VPN on or off, either way:
+   - **WinBox / WebFig:** open *WireGuard*, select `nordvpn`, press *Enable* or *Disable*.
+   - **Command:**
+     ```bash
+     ssh admin@172.26.0.1 "/system script run nordvpn-on"
+     ssh admin@172.26.0.1 "/system script run nordvpn-off"
+     ```
+3. Wait about **5 seconds**, then start the video again. On the Apple TV, close and reopen the app (or restart it).
+
+To see which door the laptop is using, run this on it and look at `loc=` (`CH` = Switzerland, `ES` = Digi):
+
+```bash
+curl -4 https://www.cloudflare.com/cdn-cgi/trace
+```
+
+### Small glossary
+
+| Word | Meaning |
+|------|---------|
+| **WireGuard** | The technology that builds the encrypted tunnel. NordVPN calls its version NordLynx. |
+| **Interface** | A door of the router. `Digi` and `nordvpn` are both interfaces. |
+| **Peer** | The server at the other end of the tunnel. |
+| **Private / public key** | Private = your secret key, never shared. Public = the server's padlock, safe to share. |
+| **Route / routing table** | Directions that say which door to use. A table is a separate page of directions. |
+| **Address list** | A named list of devices or websites. |
+| **Mangle / mark** | Putting a sticker on traffic so that the router treats it differently later. |
+| **NAT / masquerade** | Replacing the device's private address with the door's address on the way out. |
+| **FastTrack** | A router shortcut that makes traffic faster by skipping checks, including the stickers. |
+| **Connection tracking** | The router's memory of every open conversation. |
+
+### How the pieces fit together
+
+1. A device opens a **new connection**.
+2. If the device is in `nordvpn-clients`, or the destination is in `via-nordvpn`, the connection gets the sticker `nordall`.
+3. Traffic with that sticker uses the `via-nordvpn` directions.
+4. Those directions lead to the tunnel. If the tunnel is off, a backup direction leads to Digi.
+5. `nordvpn-sync` checks every 3 seconds whether the tunnel is on and enables or disables the sticker rules.
+
+### Full setup, command by command
+
+These commands rebuild the **final** configuration. They are the cleaned-up result: the real work was done in several stages, described in [What was done, in order](#what-was-done-in-order). Run them in *WinBox → New Terminal* or after `ssh admin@172.26.0.1`.
+
+#### Step 0: save a copy first
+
+```bash
+./scripts/backup_mikrotik_configs.py
+```
+
+*Why:* if something goes wrong, the previous configuration can be consulted. Raw exports contain secrets and stay on this computer.
+
+#### Step 1: create the tunnel
+
+```rsc
+/interface wireguard add name=nordvpn mtu=1420 disabled=yes private-key="<NORDVPN_PRIVATE_KEY>" comment="NordVPN"
+/ip address add address=10.5.0.2/32 interface=nordvpn comment="NordVPN"
+```
+
+- The first line creates the new door, **switched off** so that nothing changes yet. The private key is the `nordlynx_private_key` of the NordVPN account.
+- The second line gives it an address. `10.5.0.2` is the one NordVPN uses for WireGuard.
+- `mtu=1420` is the largest package that fits in the tunnel.
+
+#### Step 2: say which NordVPN server to use
+
+```rsc
+/interface wireguard peers add interface=nordvpn name=nord-ch476 public-key="OGC/9pSWiALx6wHVNxzRiYQQrAxr2TzXBmngFmyR9ws=" endpoint-address=86.104.249.177 endpoint-port=51820 allowed-address=0.0.0.0/0 persistent-keepalive=25s comment="NordVPN ch476.nordvpn.com (Zurich)"
+```
+
+- `endpoint-address` is the server's location and `public-key` is its padlock. **They must belong to the same server.**
+- `allowed-address=0.0.0.0/0` allows any website inside the tunnel. It does **not** send all traffic there.
+- `persistent-keepalive=25s` sends a small "I'm still here" signal.
+
+#### Step 3: create separate directions
+
+```rsc
+/routing table add name=via-nordvpn fib comment="NordVPN"
+/ip route add dst-address=0.0.0.0/0 gateway=nordvpn routing-table=via-nordvpn comment="NordVPN"
+/ip route add dst-address=0.0.0.0/0 gateway=Digi routing-table=via-nordvpn distance=10 comment="NordVPN: fallback to Digi"
+```
+
+- A second page of directions, used only by traffic with the sticker.
+- The first direction is the tunnel. The second is the backup: `distance=10` makes it less preferred, so it is used only when the tunnel interface is off.
+
+#### Step 4: write down who and what uses the VPN
+
+```rsc
+/ip firewall address-list add list=nordvpn-clients address=172.26.0.23 comment="NordVPN: laptop"
+/ip firewall address-list add list=nordvpn-clients address=172.26.0.35 comment="NordVPN: Apple TV"
+/ip firewall address-list add list=via-nordvpn address=<IPTV_HOSTNAME> comment="NordVPN"
+```
+
+- `nordvpn-clients`: devices that use the VPN for **everything**. They need a fixed IP (DHCP reservation).
+- `via-nordvpn`: websites that use the VPN from **any** device. The router looks up the name and keeps its addresses updated.
+
+#### Step 5: put the stickers on
+
+```rsc
+/ip firewall mangle add chain=prerouting action=mark-connection new-connection-mark=nordall passthrough=yes connection-state=new src-address=172.26.0.0/16 dst-address-list=via-nordvpn disabled=yes comment="NordVPN: mark selected hosts"
+/ip firewall mangle add chain=forward action=change-mss new-mss=clamp-to-pmtu protocol=tcp tcp-flags=syn out-interface=nordvpn passthrough=yes comment="NordVPN: MSS clamp"
+/ip firewall mangle add chain=prerouting action=mark-connection new-connection-mark=nordall passthrough=yes connection-state=new src-address-list=nordvpn-clients dst-address=!172.26.0.0/16 disabled=yes comment="NordVPN: mark laptop connections"
+/ip firewall mangle add chain=prerouting action=mark-routing new-routing-mark=via-nordvpn passthrough=no connection-mark=nordall src-address=172.26.0.0/16 dst-address=!172.26.0.0/16 disabled=yes comment="NordVPN: route marked connections"
+```
+
+| Rule | In plain words |
+|------|----------------|
+| `mark selected hosts` | "New connection to the IPTV site: put the sticker on." |
+| `MSS clamp` | "Make packages small enough for the tunnel." Avoids pages that never finish loading. |
+| `mark laptop connections` | "New connection from a listed device to the internet: put the sticker on." Despite its name, it covers every device in `nordvpn-clients`. |
+| `route marked connections` | "If it has the sticker, use the VPN directions." |
+
+- `connection-state=new` matters: only **new** connections move to the VPN, so a video that is already playing is not broken.
+- `dst-address=!172.26.0.0/16` means "not inside the house".
+- **Do not rename** these rules: the sync script finds them by their comment.
+
+#### Step 6: protect the house and avoid the shortcut
+
+```rsc
+/ip firewall filter add chain=input action=drop connection-state=new in-interface=nordvpn comment="NordVPN: drop new from tunnel to router"
+/ip firewall filter add chain=forward action=drop connection-state=new in-interface=nordvpn place-before=[find where action=fasttrack-connection and !dynamic] comment="NordVPN: drop new from tunnel to LAN"
+/ip firewall filter add chain=forward action=accept connection-state=established,related dst-address-list=via-nordvpn place-before=[find where action=fasttrack-connection and !dynamic] comment="NordVPN: bypass fasttrack (out)"
+/ip firewall filter add chain=forward action=accept connection-state=established,related src-address-list=via-nordvpn place-before=[find where action=fasttrack-connection and !dynamic] comment="NordVPN: bypass fasttrack (in)"
+/ip firewall filter add chain=forward action=accept connection-state=established,related connection-mark=nordall place-before=[find where action=fasttrack-connection and !dynamic] comment="NordVPN: bypass fasttrack (marked)"
+```
+
+- The two `drop` rules lock the new door from the outside: nobody in the tunnel can start a conversation with the router or the house. They are needed because the existing rules only blocked the Digi door.
+- The three `bypass fasttrack` rules stop VPN traffic from taking the FastTrack shortcut, which would ignore the stickers. They **must stay above** the FastTrack rule.
+
+#### Step 7: share the tunnel's address
+
+```rsc
+/ip firewall nat add chain=srcnat action=masquerade out-interface=nordvpn comment="NordVPN"
+```
+
+*Why:* NordVPN only knows `10.5.0.2`, so devices borrow that address when leaving through the tunnel.
+
+#### Step 8: create the scripts
+
+See [The scripts](#the-scripts) below, then schedule the automatic one:
+
+```rsc
+/system scheduler add name=nordvpn-sync interval=3s policy=read,write,test on-event="/system script run nordvpn-sync" comment="NordVPN: follow interface state"
+```
+
+*Why:* a timer that runs the sync script every 3 seconds.
+
+### The scripts
+
+The scripts live **on the router** (*System → Scripts*) and can be recreated with the commands below.
+
+#### `nordvpn-on`: switch on
+
+```rsc
+/system script add name=nordvpn-on policy=read,write,test source={/interface wireguard enable [find where name="nordvpn"]}
+```
+
+Opens the tunnel door. `nordvpn-sync` does the rest.
+
+#### `nordvpn-off`: switch off
+
+```rsc
+/system script add name=nordvpn-off policy=read,write,test source={/interface wireguard disable [find where name="nordvpn"]}
+```
+
+Closes the tunnel door.
+
+#### `nordvpn-sync`: the automatic one
+
+```rsc
+/system script add name=nordvpn-sync policy=read,write,test source={
+:local up [/interface get [find where name="nordvpn"] running]
+:local off [/ip firewall mangle get [find where comment="NordVPN: mark laptop connections"] disabled]
+:if ($up and $off) do={
+  /ip firewall mangle enable [find where comment="NordVPN: mark selected hosts" or comment="NordVPN: mark laptop connections" or comment="NordVPN: route marked connections"]
+  :log info "nordvpn-sync: tunnel up, new connections via NordVPN"
+}
+:if ((!$up) and (!$off)) do={
+  /ip firewall mangle disable [find where comment="NordVPN: mark selected hosts" or comment="NordVPN: mark laptop connections" or comment="NordVPN: route marked connections"]
+  :foreach c in=[/ip firewall connection find where reply-dst-address~"^10.5.0.2" or connection-mark="nordall"] do={ :do { /ip firewall connection remove $c } on-error={} }
+  :log info "nordvpn-sync: tunnel down, laptop via Digi"
+}
+}
+```
+
+Line by line:
+
+| Part | In plain words |
+|------|----------------|
+| `:local up ...` | "Is the tunnel door open?" |
+| `:local off ...` | "Are the sticker rules switched off?" |
+| `:if ($up and $off)` | **Just turned on:** enable the three sticker rules. Nothing is cut. |
+| `:if ((!$up) and (!$off))` | **Just turned off:** disable the sticker rules and forget the tunnel's connections, so apps reconnect through Digi instead of hanging. |
+| `on-error={}` | If a connection has already gone, carry on. |
+| `:log info` | Leaves a note in the router's log. |
+
+When nothing has changed, neither block runs.
+
+#### `scripts/backup_mikrotik_configs.py`: backup
+
+Runs on the computer, not on the router. It reads the configuration of both routers, saves the full version in `config/raw/` (private, never in git) and a version without passwords and keys in `config/sanitized/`.
+
+### What was done, in order
+
+1. **Looked before changing:** read the router's rules and resolved the IPTV site. It is behind Cloudflare, with two shared addresses.
+   ```bash
+   dig +short A <IPTV_HOSTNAME>
+   ```
+   ```rsc
+   /ip firewall filter print where chain=forward
+   /ip firewall mangle print
+   /ip route print
+   ```
+2. **First version:** steps 1 to 7 with server `es212` (Spain), sending only the IPTV site to the tunnel. The setup file was copied with `scp`, loaded with `/import` and deleted afterwards.
+3. **The site refused `es212`** (error 403) and the server was slow (about 3.5 Mbps). Other servers were tested with temporary rules that affected only test connections.
+4. **Changed to `es260` (Madrid)**, which answered well and gave about 320 Mbps.
+   ```rsc
+   /interface wireguard peers set [find where interface=nordvpn] name=nord-es260 endpoint-address=79.127.139.114 public-key="8dFfTRFy+rdP/za5nuCfylCOwjTD0hN52cjn3s+i5Rw=" comment="NordVPN es260.nordvpn.com (Madrid)"
+   ```
+5. **Channels still failed right after switching on**, so all the laptop's traffic was sent through the VPN as a test, with a 30-minute automatic undo. Channels then played.
+6. **Changed to `ch476` (Zurich)** because the exit had to be outside Spain.
+
+   | Server | Exit | Site's answer | Speed (one run) |
+   |--------|------|---------------|-----------------|
+   | `ch476` Zurich (**in use**) | CH | Accepted | 233 Mbps |
+   | `nl836` Amsterdam | NL | Accepted | 230 Mbps |
+   | `uk2108` London | GB | Accepted | 209 Mbps |
+   | `de1153` Frankfurt | DE | Accepted | 206 Mbps |
+   | `uk2084` London | GB | Refused (403) | 241 Mbps |
+   | `be289` Brussels | BE | Refused (403) | 229 Mbps |
+
+7. **Connections stalled when switching off**, so the laptop rules became permanent and the Digi fallback route and `nordvpn-sync` were added. The interface was then switched off and on twice to test it.
+8. **Channels failed for about 2.5 minutes after switching on.** The first version of the script deleted the open video connection, so the provider probably still counted it as active and refused a second one. The site's replies were observed with a temporary rule, then removed. Since then only **new** connections are marked and nothing is cut when switching on.
+9. **Apple TV added** by replacing the laptop's fixed address with the `nordvpn-clients` list.
+   ```rsc
+   /ip firewall mangle set [find where comment="NordVPN: mark laptop connections"] !src-address src-address-list=nordvpn-clients
+   ```
+
+All temporary test rules and timers were removed.
+
+### Common changes
+
+**Add or remove a device** (it needs a fixed IP):
+
+```rsc
+/ip firewall address-list add list=nordvpn-clients address=172.26.0.X comment="NordVPN: name"
+/ip firewall address-list remove [find where list=nordvpn-clients and address=172.26.0.X]
+```
+
+**Add a website for every device:**
+
+```rsc
+/ip firewall address-list add list=via-nordvpn address=example.com comment="NordVPN"
+```
+
+**Change server.** Get a server's name, address and public key (country `209` is Switzerland, `153` the Netherlands):
+
+```bash
+curl -sg 'https://api.nordvpn.com/v1/servers/recommendations?filters[country_id]=209&filters[servers_technologies][identifier]=wireguard_udp&limit=3' | python3 -c '
+import sys, json
+for s in json.load(sys.stdin):
+    key = [m["value"] for t in s["technologies"] if t["identifier"] == "wireguard_udp" for m in t["metadata"] if m["name"] == "public_key"][0]
+    print(s["hostname"], s["station"], key)'
+```
+
+```rsc
+/interface wireguard peers set [find where interface=nordvpn] name=nord-NAME endpoint-address=SERVER_IP public-key="SERVER_PUBLIC_KEY" comment="NordVPN NAME"
+```
+
+**Change the private key** (for example, after rotating it at NordVPN):
+
+```rsc
+/interface wireguard set [find where name=nordvpn] private-key="<NEW_PRIVATE_KEY>"
+```
+
+### If something does not work
+
+| Problem | What to do |
+|---------|------------|
+| A channel does not start after switching | Wait 2–3 minutes and retry: the provider may still be counting the old stream. Next time, stop the video first. |
+| No internet with the VPN on | The NordVPN server may be down. Run `nordvpn-off`, then change server. |
+| A site or app refuses to play | It may block VPNs or be limited to Spain. Switch off, or try another server. |
+| A device still uses Digi | Close and reopen its apps, and check that its IP is in `nordvpn-clients`. |
+
+Useful checks in the router terminal:
+
+```rsc
+/interface wireguard print
+/interface wireguard peers print proplist=name,last-handshake,rx,tx where interface=nordvpn
+/ip firewall mangle print stats where comment~"NordVPN"
+/ip firewall connection print where reply-dst-address~"^10.5.0.2"
+/log print where message~"nordvpn-sync"
+```
+
+### Known limits
+
+- **No kill switch:** with the VPN off, traffic uses Digi.
+- **It follows the switch, not NordVPN's health:** if the server fails while the VPN is on, the listed devices lose internet until it is switched off.
+- **IPv4 only**, and name lookups (DNS) still go through the home router.
+- **Shared Cloudflare addresses:** other sites on the same addresses as the IPTV site also use the VPN.
+- **Not yet verified:** the Apple TV's traffic through the tunnel. The VPN was off when it was added.
+
+### Removing everything
+
+Save a backup first. `nordvpn-sync` must go before the rules it uses:
+
+```rsc
+/system scheduler remove [find where name="nordvpn-sync"]
+/system script remove [find where name~"^nordvpn-"]
+/interface wireguard disable [find where name="nordvpn"]
+/ip firewall mangle remove [find where comment~"^NordVPN"]
+/ip firewall filter remove [find where comment~"^NordVPN"]
+/ip firewall nat remove [find where comment="NordVPN"]
+/ip firewall address-list remove [find where !dynamic and (list="via-nordvpn" or list="nordvpn-clients")]
+/ip route remove [find where routing-table="via-nordvpn"]
+/routing table remove [find where name="via-nordvpn"]
+/ip address remove [find where interface="nordvpn"]
+/interface wireguard peers remove [find where interface="nordvpn"]
+/interface wireguard remove [find where name="nordvpn"]
+```
+
+These removal commands have not been run.
 
 ---
 
@@ -581,7 +944,7 @@ Then continue from the Pending checklist.
 
 ## Live Topology Snapshot (Latest Router Exports)
 
-Source: `config/sanitized/*-20261201-210433.sanitized.rsc`
+Source: `config/sanitized/*-20261201-221212.sanitized.rsc`
 
 ```mermaid
 flowchart TB
