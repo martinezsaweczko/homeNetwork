@@ -54,6 +54,11 @@ def sanitize_config(text: str) -> str:
             re.compile(r"(?i)(mac-address=\s*)(\\\s*\n\s*)?[0-9A-F:]{17}"),
             r"\1__REDACTED__",
         ),
+        (
+            # DHCP client-id embeds the device MAC address.
+            re.compile(r'(?i)(client-id=\s*)(\\\s*\n\s*)?("[^"]*"|\S+)'),
+            r"\1__REDACTED__",
+        ),
         (re.compile(r"(?i)(#\s*serial number\s*=\s*).+"), r"\1__REDACTED__"),
         (re.compile(r'(?i)(url=)"[^"]+"'), r'\1"__REDACTED_URL__"'),
     ]

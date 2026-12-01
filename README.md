@@ -42,7 +42,7 @@ Pending:
 
 ## Live Topology Snapshot (Latest Router Exports)
 
-Source: `config/sanitized/*-20261201-221212.sanitized.rsc`
+Source: `config/sanitized/*-20261201-223634.sanitized.rsc`
 
 ```mermaid
 flowchart TB
@@ -297,6 +297,14 @@ flowchart TD
 - **Backend:** No configuration changes.
 - The IPTV hostname and `client-id` values were masked by hand in these two files.
 
+### 2026-12-01 22:36:34 (local time)
+**File:** `isp-20261201-223634.sanitized.rsc` / `backend-20261201-223634.sanitized.rsc`
+
+**Changes since 22:12:12:**
+- **ISP:** IPTV site filter removed (site list, sticker rule, two FastTrack rules, reference in `nordvpn-sync`). Only devices in `nordvpn-clients` use NordVPN.
+- **Backend:** No configuration changes.
+- The backup script now masks `client-id` values, which contain MAC addresses.
+
 ---
 
 ## WireGuard VPN
@@ -438,14 +446,14 @@ The router decides which door each device uses:
 |-----|------------|-------------|
 | Laptop `172.26.0.23` | All internet traffic via Zurich | Digi |
 | Apple TV `172.26.0.35` | All internet traffic via Zurich | Digi |
-| Any other device | Only the IPTV site via Zurich | Digi |
+| Any other device | Digi | Digi |
 | Traffic inside the house (`172.26.x.x`) | Direct | Direct |
 
 ```mermaid
 flowchart LR
     D["Laptop / Apple TV"] --> R{"ISP router:<br/>is nordvpn on?"}
     O["Other devices"] --> R
-    R -->|"on: chosen devices,<br/>or the IPTV site"| T["NordVPN tunnel<br/>Zurich"]
+    R -->|"on: chosen devices"| T["NordVPN tunnel<br/>Zurich"]
     R -->|"everything else,<br/>or VPN off"| G["Digi"]
     T --> I[Internet]
     G --> I
@@ -487,7 +495,7 @@ curl -4 https://www.cloudflare.com/cdn-cgi/trace
 ### How the pieces fit together
 
 1. A device opens a **new connection**.
-2. If the device is in `nordvpn-clients`, or the destination is in `via-nordvpn`, the connection gets the sticker `nordall`.
+2. If the device is in `nordvpn-clients`, the connection gets the sticker `nordall`.
 3. Traffic with that sticker uses the `via-nordvpn` directions.
 4. Those directions lead to the tunnel. If the tunnel is off, a backup direction leads to Digi.
 5. `nordvpn-sync` checks every 3 seconds whether the tunnel is on and enables or disables the sticker rules.
@@ -536,61 +544,54 @@ These commands rebuild the **final** configuration. They are the cleaned-up resu
 - A second page of directions, used only by traffic with the sticker.
 - The first direction is the tunnel. The second is the backup: `distance=10` makes it less preferred, so it is used only when the tunnel interface is off.
 
-#### Step 4: write down who and what uses the VPN
+#### Step 4: write down who uses the VPN
 
 ```rsc
 /ip firewall address-list add list=nordvpn-clients address=172.26.0.23 comment="NordVPN: laptop"
 /ip firewall address-list add list=nordvpn-clients address=172.26.0.35 comment="NordVPN: Apple TV"
-/ip firewall address-list add list=via-nordvpn address=<IPTV_HOSTNAME> comment="NordVPN"
 ```
 
 - `nordvpn-clients`: devices that use the VPN for **everything**. They need a fixed IP (DHCP reservation).
-- `via-nordvpn`: websites that use the VPN from **any** device. The router looks up the name and keeps its addresses updated.
 
 #### Step 5: put the stickers on
 
 ```rsc
-/ip firewall mangle add chain=prerouting action=mark-connection new-connection-mark=nordall passthrough=yes connection-state=new src-address=172.26.0.0/16 dst-address-list=via-nordvpn disabled=yes comment="NordVPN: mark selected hosts"
 /ip firewall mangle add chain=forward action=change-mss new-mss=clamp-to-pmtu protocol=tcp tcp-flags=syn out-interface=nordvpn passthrough=yes comment="NordVPN: MSS clamp"
 /ip firewall mangle add chain=prerouting action=mark-connection new-connection-mark=nordall passthrough=yes connection-state=new src-address-list=nordvpn-clients dst-address=!172.26.0.0/16 disabled=yes comment="NordVPN: mark laptop connections"
 /ip firewall mangle add chain=prerouting action=mark-routing new-routing-mark=via-nordvpn passthrough=no connection-mark=nordall src-address=172.26.0.0/16 dst-address=!172.26.0.0/16 disabled=yes comment="NordVPN: route marked connections"
 ```
 
-**The idea: a post office.** The router is a post office with two exits, **Digi** (the normal one) and **NordVPN** (the tunnel). Data travels in small envelopes called **packets**. A video takes thousands of them, all part of one conversation, called a **connection**. These rules put a sticker named `nordall` on some conversations and send those to NordVPN. The sticker exists only in the router's memory: websites never see it.
+**The idea: a post office.** The router is a post office with two exits, **Digi** (the normal one) and **NordVPN** (the tunnel). Data travels in small envelopes called **packets**. A video takes thousands of them, all part of one conversation, called a **connection**. These rules put a sticker named `nordall` on the conversations of chosen devices and send those to NordVPN. The sticker exists only in the router's memory: websites never see it.
 
-**Rule 1, `mark selected hosts`:** *"If any device at home starts a conversation with the IPTV site, put the sticker on it."*
+**Rule 1, `MSS clamp`:** *"When a conversation starts through the tunnel, tell the other side to send smaller pieces."* The tunnel puts each envelope inside another, encrypted one, which takes space. Without this rule, large envelopes can get lost and pages never finish loading.
 
 | Part | Meaning |
 |------|---------|
 | `/ip firewall mangle add` | Add a rule to the section that labels or adjusts traffic |
+| `chain=forward` | Traffic passing through the router |
+| `out-interface=nordvpn` | Only if it leaves by the tunnel |
+| `protocol=tcp` | Only TCP, used by most websites |
+| `tcp-flags=syn` | Only the opening "hello", when sizes are agreed |
+| `action=change-mss` | Change the maximum size announced in that hello |
+| `new-mss=clamp-to-pmtu` | Work out the size that fits this path |
+| `passthrough=yes` | Keep checking the next rules |
+
+It chooses no traffic, so it can stay on all the time.
+
+**Rule 2, `mark laptop connections`:** *"If a listed device starts a conversation with anything on the internet, put the sticker on it."* Despite its name, it covers every device in `nordvpn-clients`.
+
+| Part | Meaning |
+|------|---------|
 | `chain=prerouting` | Do it as the envelope arrives, before the exit is chosen |
 | `connection-state=new` | Only the first envelope of a new conversation, so a video already playing is not broken |
-| `src-address=172.26.0.0/16` | It comes from home (any address starting with `172.26.`) |
-| `dst-address-list=via-nordvpn` | It goes to a site on that list |
+| `src-address-list=nordvpn-clients` | It comes from a device on that list |
+| `dst-address=!172.26.0.0/16` | It does **not** go to another device at home (`!` means "not"). Otherwise, local printers and servers would be sent to the tunnel and fail |
 | `action=mark-connection` | Put a sticker on the whole conversation |
 | `new-connection-mark=nordall` | The sticker's name |
 | `passthrough=yes` | Keep checking the next rules |
 | `disabled=yes` | Created switched off; `nordvpn-sync` switches it on with the VPN |
 
-**Rule 2, `MSS clamp`:** *"When a conversation starts through the tunnel, tell the other side to send smaller pieces."* The tunnel puts each envelope inside another, encrypted one, which takes space. Without this rule, large envelopes can get lost and pages never finish loading.
-
-| Part | Meaning |
-|------|---------|
-| `chain=forward` | Traffic passing through the router |
-| `out-interface=nordvpn` | Only if it leaves by the tunnel |
-| `protocol=tcp` | Only TCP, used by most websites and the IPTV stream |
-| `tcp-flags=syn` | Only the opening "hello", when sizes are agreed |
-| `action=change-mss` | Change the maximum size announced in that hello |
-| `new-mss=clamp-to-pmtu` | Work out the size that fits this path |
-
-**Rule 3, `mark laptop connections`:** *"If a listed device starts a conversation with anything on the internet, put the sticker on it."* Despite its name, it covers every device in `nordvpn-clients`. It works like rule 1, except for:
-
-| Part | Meaning |
-|------|---------|
-| `src-address-list=nordvpn-clients` | It comes from a device on that list |
-| `dst-address=!172.26.0.0/16` | It does **not** go to another device at home (`!` means "not"). Otherwise, local printers and servers would be sent to the tunnel and fail |
-
-**Rule 4, `route marked connections`:** *"If it has the sticker and is going out, use the NordVPN exit."* Rules 1 and 3 only put stickers on; this one acts on them.
+**Rule 3, `route marked connections`:** *"If it has the sticker and is going out, use the NordVPN exit."* Rule 2 only puts the sticker on; this one acts on it.
 
 | Part | Meaning |
 |------|---------|
@@ -600,28 +601,24 @@ These commands rebuild the **final** configuration. They are the cleaned-up resu
 | `action=mark-routing` | Choose which page of directions to use |
 | `new-routing-mark=via-nordvpn` | Use the page from Step 3, which leads to the tunnel |
 | `passthrough=no` | Decision made: skip the remaining rules in this group |
+| `disabled=yes` | Created switched off; `nordvpn-sync` switches it on with the VPN |
 
 **Examples with the VPN on:**
 
-| What happens | Rule 1 | Rule 3 | Sticker? | Exit |
-|--------------|--------|--------|----------|------|
-| Laptop opens Google | No | Yes | Yes | Zurich |
-| Apple TV opens Netflix | No | Yes | Yes | Zurich |
-| iPad opens the IPTV site | Yes | No | Yes | Zurich |
-| iPad opens Google | No | No | No | Digi |
-| Laptop connects to `172.26.20.249` | No | No | No | Direct, inside home |
+| What happens | Sticker? | Exit |
+|--------------|----------|------|
+| Laptop opens Google | Yes | Zurich |
+| Apple TV opens Netflix | Yes | Zurich |
+| iPad opens Google | No | Digi |
+| Laptop connects to `172.26.20.249` | No | Direct, inside home |
 
-`via-nordvpn` names two separate things: a **list of sites** (rule 1) and a **page of directions** (rule 4).
-
-**Do not rename** rules 1, 3 and 4: the sync script finds them by their comment.
+**Do not rename** rules 2 and 3: the sync script finds them by their comment.
 
 #### Step 6: protect the house and avoid the shortcut
 
 ```rsc
 /ip firewall filter add chain=input action=drop connection-state=new in-interface=nordvpn comment="NordVPN: drop new from tunnel to router"
 /ip firewall filter add chain=forward action=drop connection-state=new in-interface=nordvpn place-before=[find where action=fasttrack-connection and !dynamic] comment="NordVPN: drop new from tunnel to LAN"
-/ip firewall filter add chain=forward action=accept connection-state=established,related dst-address-list=via-nordvpn place-before=[find where action=fasttrack-connection and !dynamic] comment="NordVPN: bypass fasttrack (out)"
-/ip firewall filter add chain=forward action=accept connection-state=established,related src-address-list=via-nordvpn place-before=[find where action=fasttrack-connection and !dynamic] comment="NordVPN: bypass fasttrack (in)"
 /ip firewall filter add chain=forward action=accept connection-state=established,related connection-mark=nordall place-before=[find where action=fasttrack-connection and !dynamic] comment="NordVPN: bypass fasttrack (marked)"
 ```
 
@@ -643,25 +640,17 @@ These commands rebuild the **final** configuration. They are the cleaned-up resu
 - **Why:** the existing rules block strangers only at the Digi door. The tunnel is a new door and needs its own lock.
 - **Browsing still works:** only `new` conversations coming **from** the tunnel are dropped. Replies to conversations started at home are `established`.
 
-**Job 2: do not take the shortcut (rules 3, 4 and 5).** FastTrack sends established conversations down a fast lane that skips most checks, including the stickers:
+**Job 2: do not take the shortcut (rule 3, `bypass fasttrack (marked)`).** FastTrack sends established conversations down a fast lane that skips most checks, including the stickers:
 
-| | Without these rules | With these rules |
+| | Without this rule | With this rule |
 |---|---------------------|------------------|
 | First envelope | Sent to NordVPN | Sent to NordVPN |
 | Later envelopes | Fast lane: skip the stickers and try to leave by Digi | Checked and sent to NordVPN |
 | Result | The connection breaks | It works |
 
-Each rule says "let it through the normal way", so the guard never reaches the FastTrack instruction:
+It says "let any conversation with the sticker (`connection-mark=nordall`) through the normal way", so the guard never reaches the FastTrack instruction. The sticker belongs to the whole conversation, so one rule covers both directions.
 
-| Rule | Condition | In plain words |
-|------|-----------|----------------|
-| 3 `(out)` | `dst-address-list=via-nordvpn` | Going **to** the IPTV site |
-| 4 `(in)` | `src-address-list=via-nordvpn` | Coming back **from** the IPTV site |
-| 5 `(marked)` | `connection-mark=nordall` | Any conversation with the sticker, in both directions |
-
-Rules 3 and 4 are mostly leftovers from the first version. Rule 5 already covers the IPTV site's VPN connections. They are harmless; test before removing them.
-
-**Why the order matters:** `place-before=[find where action=fasttrack-connection and !dynamic]` means "put this rule **above** the FastTrack rule" (`!dynamic` ignores those the router creates itself). Below it, rules 3 to 5 would be read too late. Rule 1 does not need it, because FastTrack is in the `forward` list and rule 1 is in `input`.
+**Why the order matters:** `place-before=[find where action=fasttrack-connection and !dynamic]` means "put this rule **above** the FastTrack rule" (`!dynamic` ignores those the router creates itself). Below it, rule 3 would be read too late. Rule 1 does not need it, because FastTrack is in the `forward` list and rule 1 is in `input`.
 
 These rules do not choose who uses the VPN, so they can stay enabled when it is off.
 
@@ -729,11 +718,11 @@ Closes the tunnel door.
 :local up [/interface get [find where name="nordvpn"] running]
 :local off [/ip firewall mangle get [find where comment="NordVPN: mark laptop connections"] disabled]
 :if ($up and $off) do={
-  /ip firewall mangle enable [find where comment="NordVPN: mark selected hosts" or comment="NordVPN: mark laptop connections" or comment="NordVPN: route marked connections"]
+  /ip firewall mangle enable [find where comment="NordVPN: mark laptop connections" or comment="NordVPN: route marked connections"]
   :log info "nordvpn-sync: tunnel up, new connections via NordVPN"
 }
 :if ((!$up) and (!$off)) do={
-  /ip firewall mangle disable [find where comment="NordVPN: mark selected hosts" or comment="NordVPN: mark laptop connections" or comment="NordVPN: route marked connections"]
+  /ip firewall mangle disable [find where comment="NordVPN: mark laptop connections" or comment="NordVPN: route marked connections"]
   :foreach c in=[/ip firewall connection find where reply-dst-address~"^10.5.0.2" or connection-mark="nordall"] do={ :do { /ip firewall connection remove $c } on-error={} }
   :log info "nordvpn-sync: tunnel down, laptop via Digi"
 }
@@ -746,7 +735,7 @@ Line by line:
 |------|----------------|
 | `:local up ...` | "Is the tunnel door open?" |
 | `:local off ...` | "Are the sticker rules switched off?" |
-| `:if ($up and $off)` | **Just turned on:** enable the three sticker rules. Nothing is cut. |
+| `:if ($up and $off)` | **Just turned on:** enable the two sticker rules. Nothing is cut. |
 | `:if ((!$up) and (!$off))` | **Just turned off:** disable the sticker rules and forget the tunnel's connections, so apps reconnect through Digi instead of hanging. |
 | `on-error={}` | If a connection has already gone, carry on. |
 | `:log info` | Leaves a note in the router's log. |
@@ -791,7 +780,7 @@ Three parts work together:
    /ip firewall mangle print
    /ip route print
    ```
-2. **First version:** steps 1 to 7 with server `es212` (Spain), sending only the IPTV site to the tunnel. The setup file was copied with `scp`, loaded with `/import` and deleted afterwards.
+2. **First version:** steps 1 to 7 with server `es212` (Spain), plus a filter that sent only the IPTV site to the tunnel (removed in point 10). The setup file was copied with `scp`, loaded with `/import` and deleted afterwards.
 3. **The site refused `es212`** (error 403) and the server was slow (about 3.5 Mbps). Other servers were tested with temporary rules that affected only test connections.
 4. **Changed to `es260` (Madrid)**, which answered well and gave about 320 Mbps.
    ```rsc
@@ -815,6 +804,12 @@ Three parts work together:
    ```rsc
    /ip firewall mangle set [find where comment="NordVPN: mark laptop connections"] !src-address src-address-list=nordvpn-clients
    ```
+10. **IPTV site filter removed**, because the devices are now chosen by the list. These were the commands (the sync script was also updated):
+    ```rsc
+    /ip firewall mangle remove [find where comment="NordVPN: mark selected hosts"]
+    /ip firewall filter remove [find where comment="NordVPN: bypass fasttrack (out)" or comment="NordVPN: bypass fasttrack (in)"]
+    /ip firewall address-list remove [find where list="via-nordvpn" and !dynamic]
+    ```
 
 All temporary test rules and timers were removed.
 
@@ -825,12 +820,6 @@ All temporary test rules and timers were removed.
 ```rsc
 /ip firewall address-list add list=nordvpn-clients address=172.26.0.X comment="NordVPN: name"
 /ip firewall address-list remove [find where list=nordvpn-clients and address=172.26.0.X]
-```
-
-**Add a website for every device:**
-
-```rsc
-/ip firewall address-list add list=via-nordvpn address=example.com comment="NordVPN"
 ```
 
 **Change server.** Get a server's name, address and public key (country `209` is Switzerland, `153` the Netherlands):
@@ -877,8 +866,7 @@ Useful checks in the router terminal:
 - **No kill switch:** with the VPN off, traffic uses Digi.
 - **It follows the switch, not NordVPN's health:** if the server fails while the VPN is on, the listed devices lose internet until it is switched off.
 - **IPv4 only**, and name lookups (DNS) still go through the home router.
-- **Shared Cloudflare addresses:** other sites on the same addresses as the IPTV site also use the VPN.
-- **Not yet verified:** the Apple TV's traffic through the tunnel. The VPN was off when it was added.
+- **Not yet verified:** the Apple TV's traffic through the tunnel, and switching on after the IPTV filter was removed. The VPN was off during both changes.
 
 ### Removing everything
 
@@ -891,7 +879,7 @@ Save a backup first. `nordvpn-sync` must go before the rules it uses:
 /ip firewall mangle remove [find where comment~"^NordVPN"]
 /ip firewall filter remove [find where comment~"^NordVPN"]
 /ip firewall nat remove [find where comment="NordVPN"]
-/ip firewall address-list remove [find where !dynamic and (list="via-nordvpn" or list="nordvpn-clients")]
+/ip firewall address-list remove [find where list="nordvpn-clients"]
 /ip route remove [find where routing-table="via-nordvpn"]
 /routing table remove [find where name="via-nordvpn"]
 /ip address remove [find where interface="nordvpn"]
@@ -1071,7 +1059,7 @@ Then continue from the Pending checklist.
 
 ## Live Topology Snapshot (Latest Router Exports)
 
-Source: `config/sanitized/*-20261201-221212.sanitized.rsc`
+Source: `config/sanitized/*-20261201-223634.sanitized.rsc`
 
 ```mermaid
 flowchart TB
