@@ -16,7 +16,7 @@ Current high-level approach:
 Completed:
 - [x] Disabled legacy chained NAT path to backend transit IP (`172.26.40.2`) on ISP.
 - [x] Disabled legacy backend `dstnat` publish rules from `UPLINK-A`.
-- [x] Moved WAN publishing on ISP to VLAN20 webserver (`172.26.20.254`, ports `443` and `4000`).
+- [x] Moved WAN publishing on ISP to VLAN20 (ports `443` and `4000`); target is now the Envoy Public Gateway at `172.26.20.37`.
 - [x] Added/cleaned static routes on ISP to Room B networks via `172.26.40.2`:
   - `172.26.10.0/24`
   - `172.26.20.0/24`
@@ -42,7 +42,7 @@ Pending:
 
 ## Live Topology Snapshot (Latest Router Exports)
 
-Source: `config/sanitized/*-20260929-192703.sanitized.rsc`
+Source: `config/sanitized/*-20261201-210433.sanitized.rsc`
 
 ```mermaid
 flowchart TB
@@ -53,7 +53,7 @@ flowchart TB
     end
 
     subgraph RoomA["Room A — ISP Router RB4011 Internet Router"]
-        DIGI["PPPoE Digi\nvia VLAN_DIGI id 20 on WAN ether1\nadd-default-route + peer DNS"]
+        DIGI["PPPoE Digi\nvia VLAN_DIGI id 20 on WAN ether1\nadd-default-route"]
         A["ISP Router\nidentity: Internet Router"]
         ETHB["ETH-BRIDGE\n172.26.0.1/24\nDHCP + DNS"]
         A4["ether4\n172.26.40.1/30\nLink to Router B"]
@@ -75,7 +75,7 @@ flowchart TB
         UA["UPLINK-A ether1\n172.26.40.2/30\ndefault GW 172.26.40.1"]
         BL["BRIDGE-LAN\nvlan-filtering=yes\n172.26.32.1/24 legacy"]
         V10["VLAN10-MGMT\n172.26.10.1/24\nDHCP 10.100–10.254"]
-        V20["VLAN20-GW SERVERS\n172.26.20.1/24\nDHCP 20.100–20.254"]
+        V20["VLAN20-SERVERS\n172.26.20.1/24\nDHCP 20.100–20.254"]
         V30["VLAN30-USERS\n172.26.30.1/24\nDHCP 30.100–30.254"]
         LAG["LAG-SWITCH-V2\nbalance-xor\nslaves ether7–10\ntagged trunk 10,20,30"]
         E2["ether2/3 access\nPVID 10 untagged"]
@@ -105,20 +105,20 @@ flowchart TB
     end
 
     subgraph Hosts["Key hosts"]
-        WEB["Webserver / services\n172.26.20.254\nDNS: server, registry,\nperiodico, impresora"]
-        FED["Fedora Server\n172.26.20.250"]
-        LEG["Legacy / PXE path\n172.26.32.250 next-server\nleases e.g. .130 .240"]
+        WEB["Envoy Public Gateway\n172.26.20.37\nWAN publish target"]
+        SRV["Server\n172.26.20.249 (DNS record)\nDNS: server, registry,\nperiodico, impresora"]
+        LEG["Legacy / PXE path\n172.26.32.250 next-server\nleases e.g. .240"]
     end
 
     A4 --> T --> UA
     LAG --> SW
     SW20 --> WEB
-    SW20 --> FED
+    SW20 --> SRV
     BL -.-> LEG
 
     I -->|"WireGuard UDP 51820\ndst-nat → 172.26.40.2"| WG
     WG -.->|"VPN tunnel\nwg0 172.26.50.1/24"| B
-    DIGI -->|"dst-nat WAN TCP 443,4000\n→ 172.26.20.254:443"| WEB
+    DIGI -->|"dst-nat WAN TCP 443,4000\n→ 172.26.20.37:443"| WEB
     A -->|"static routes via 172.26.40.2"| V10
     A -->|"static routes via 172.26.40.2"| V20
     A -->|"static routes via 172.26.40.2"| V30
@@ -134,7 +134,7 @@ flowchart TB
     class I,ONT,DIGI edge;
     class A,B,ETHB,A4,UA,BL router;
     class V10,V20,V30,LAN0,T net;
-    class WEB,FED,LEG,PI host;
+    class WEB,SRV,LEG,PI host;
     class SW,SW10,SW20,SW30 switch;
     class LAG,E2,E5 lag;
     class WG net;
@@ -161,7 +161,7 @@ flowchart TB
 | ISP WAN dst-nat WireGuard | UDP `51820` → `172.26.40.2:51820` **active** |
 | Backend default route | `0.0.0.0/0` → `172.26.40.1` |
 | ISP edge NAT | `srcnat masquerade` out `Digi` **active** |
-| ISP WAN dst-nat web | `443,4000` → `172.26.20.254:443` **active** |
+| ISP WAN dst-nat web | `443,4000` → `172.26.20.37:443` **active** |
 | ISP legacy dst-nat to `172.26.40.2` / `172.26.32.250` | **disabled** |
 | Backend `srcnat masquerade` out `UPLINK-A` | **still active** (double NAT) |
 | Backend legacy `dstnat` from uplink | **disabled** |
@@ -176,12 +176,12 @@ flowchart TB
 | `LAG-SWITCH-V2` (`ether7–10`, `balance-xor`) | Tagged trunk VLANs 10,20,30 to managed switch |
 
 Notes from latest exports:
-- WAN services publish straight to VLAN20 host `172.26.20.254` (not legacy `172.26.32.250`).
+- WAN services publish to the Envoy Public Gateway `172.26.20.37` (MetalLB pool), not legacy `172.26.32.250`.
 - Backend still masquerades toward ISP uplink — remove when pure routed path is fully trusted.
 - Backend legacy `dstnat` rules remain present but disabled.
 - ISP DHCP pool now aligned to `/24` (`172.26.0.2–172.26.0.254`); printer reservation moved to `172.26.0.130`.
-- ISP DNS servers now use internal `172.26.20.37` (PiHole) with `8.8.1.1` fallback; added static records for `grafana`, `mysql`, `netflow`/`pihole`.
-- IP traffic-flow (ipfix) enabled on both routers, target `172.26.20.36`; SNMP enabled on both routers.
+- ISP DNS servers are internal `172.26.20.38` plus `8.8.8.8`; PPPoE peer DNS is not used.
+- IP traffic-flow (ipfix) enabled on the ISP router, target `172.26.20.36`; SNMP enabled on both routers.
 
 ## Target Network Design (After Switch/VLAN Cutover)
 
@@ -193,7 +193,7 @@ flowchart TD
     S2 --> M2[VLAN 10 MGMT\n172.26.10.0/24]
     S2 --> V202[VLAN 20 SERVERS\n172.26.20.0/24]
     S2 --> U2[VLAN 30 USERS\n172.26.30.0/24]
-    V202 --> W2[Published services\n172.26.20.254]
+    V202 --> W2[Published services\n172.26.20.37]
 
     classDef edge2 fill:#1f2937,color:#fff,stroke:#60a5fa,stroke-width:2px;
     classDef router2 fill:#0b3d2e,color:#fff,stroke:#34d399,stroke-width:2px;
@@ -268,6 +268,26 @@ flowchart TD
 - ✅ Firewall rules active on both routers (input + forward)
 - ✅ ISP static route for VPN subnet present
 
+### 2026-11-08 21:22:06 (local time)
+**File:** `isp-20261108-212206.sanitized.rsc` / `backend-20261108-212206.sanitized.rsc`
+
+**Changes since 2026-09-29:**
+- **ISP:** WAN publish (`443,4000`) and its firewall rule moved from `172.26.20.249` to `172.26.20.37` (Envoy Public Gateway).
+- **ISP:** DNS records added: `whatsappbot`, `pdf`, `claudeai`, `finanzas` (`172.26.20.34`); `kiosk`, `mentorium` (`172.26.20.37`).
+- **ISP:** Packet sniffer settings added (filter `172.26.0.35/32`).
+- **Backend:** No configuration changes.
+
+### 2026-12-01 21:04:33 (local time)
+**File:** `isp-20261201-210433.sanitized.rsc` / `backend-20261201-210433.sanitized.rsc`
+
+**Changes since 2026-11-08 (server change):**
+- **ISP:** DNS servers changed from `172.26.20.37,8.8.1.1` to `172.26.20.38,8.8.8.8`; PPPoE `use-peer-dns=yes` removed.
+- **ISP:** DHCP reservations added: `172.26.0.31` (tiraled), `172.26.0.23`, `172.26.0.106`.
+- **ISP:** DNS records added: `epaper` (`172.26.0.106`), `kiosko` (`172.26.20.37`), `tiraled` (`172.26.0.31`); comments added to k8s1/k8s2 records.
+- **Backend:** `multipath=3` set on the `metallb` BGP instance.
+- **Backend:** DHCP reservations removed for `172.26.20.249` (server) and `172.26.20.250` (Fedora).
+- **Backend:** `172.26.20.246` reservation has a new client-id, and its comment is corrected to `k8s3`.
+
 ---
 
 ## WireGuard VPN
@@ -292,7 +312,7 @@ Once connected, the VPN client has access to:
 - **ISP router:** `172.26.0.1` (SSH, Webfig, Winbox)
 - **Backend router:** `172.26.32.1`, `172.26.10.1`, `172.26.20.1`, `172.26.30.1`
 - **K8s nodes:** `172.26.20.248`–`172.26.20.246` and `172.26.10.248`–`172.26.10.246`
-- **Webserver / services:** `172.26.20.249`, `172.26.20.250`
+- **Server / services:** `172.26.20.249`, MetalLB pool `172.26.20.32/27`
 - **Any other internal host** by IP or DNS name (e.g., `k8s1.martinez-saweczko.es`)
 
 ### Router Configuration Summary
@@ -354,7 +374,7 @@ The K8s cluster (nodes `172.26.20.248`, `.247`, `.246`) advertises its LoadBalan
 
 ```rsc
 # BGP instance & template
-/routing bgp instance add name=metallb as=64512
+/routing bgp instance add name=metallb as=64512 multipath=3
 /routing bgp template add name=metallb as=64512 output.network=metallb-out
 
 # Output filter: prevent router from advertising its own routes to K8s
@@ -380,8 +400,8 @@ The K8s cluster (nodes `172.26.20.248`, `.247`, `.246`) advertises its LoadBalan
 ### Notes & caveats
 
 - **Router-ID**: ROS 7.23.2 does not accept `router-id` on the BGP template in this build. The dynamic routing-id (`172.26.50.1` from `wg0`) is used as the BGP router-id. This is functionally fine for eBGP peering inside the lab.
-- **ECMP**: Equal-cost multipath is enabled by default in ROS 7. Once K8s speakers are online and advertise the same prefix, verify with `/ip route print detail where dst-address in 172.26.20.32/27`.
-- **ISP dst-nat**: WAN `443`/`4000` still points to `172.26.20.254` (webserver). Repointing to a MetalLB service IP is tracked as a future step.
+- **ECMP**: The `metallb` BGP instance has `multipath=3` (one path per K8s node). Verify with `/ip route print detail where dst-address in 172.26.20.32/27`.
+- **ISP dst-nat**: WAN `443`/`4000` points to the Envoy Public Gateway at `172.26.20.37`, inside the MetalLB pool.
 
 ### Verification commands
 
@@ -542,13 +562,13 @@ Use this checklist at the beginning of the next session:
    - latest `config/sanitized/isp-*.sanitized.rsc`
    - latest `config/sanitized/backend-*.sanitized.rsc`
 3. Confirm current state:
-   - ISP direct publish to `172.26.20.254` (`443`, `4000` → to-ports `443`)
+   - ISP direct publish to `172.26.20.37` (`443`, `4000` → to-ports `443`)
    - backend `srcnat masquerade` on `UPLINK-A` still **enabled** (pending removal)
    - backend legacy `dstnat` disabled
    - ISP static routes to `172.26.10/20/30/32/50` via `172.26.40.2`
    - backend LAG `LAG-SWITCH-V2` trunk tagged 10/20/30
    - WireGuard `wg0` running on backend, peers `laptop` + `spare`, UDP `51820` forwarded from ISP
-   - MetalLB BGP peers configured on backend (local AS 64512, peers to `172.26.20.248`, `.247`, `.246`); waiting for K8s side to come online
+   - MetalLB BGP peers configured on backend (local AS 64512, peers to `172.26.20.248`, `.247`, `.246`)
   4. Continue from `Pending` checklist under **Current Migration Status**.
 
 Starter prompt for next time:
@@ -561,7 +581,7 @@ Then continue from the Pending checklist.
 
 ## Live Topology Snapshot (Latest Router Exports)
 
-Source: `config/sanitized/*-20260929-192703.sanitized.rsc`
+Source: `config/sanitized/*-20261201-210433.sanitized.rsc`
 
 ```mermaid
 flowchart TB
@@ -572,7 +592,7 @@ flowchart TB
     end
 
     subgraph RoomA["Room A — ISP Router RB4011 (Internet Router)"]
-        DIGI["PPPoE Digi\nvia VLAN_DIGI id 20 on WAN ether1\nadd-default-route + peer DNS"]
+        DIGI["PPPoE Digi\nvia VLAN_DIGI id 20 on WAN ether1\nadd-default-route"]
         A["ISP Router\nidentity: Internet Router"]
         ETHB["ETH-BRIDGE\n172.26.0.1/24\nDHCP + DNS"]
         A4["ether4\n172.26.40.1/30\nLink to Router B"]
@@ -594,7 +614,7 @@ flowchart TB
         UA["UPLINK-A ether1\n172.26.40.2/30\ndefault GW 172.26.40.1"]
         BL["BRIDGE-LAN\nvlan-filtering=yes\n172.26.32.1/24 legacy"]
         V10["VLAN10-MGMT\n172.26.10.1/24\nDHCP 10.100–10.254"]
-        V20["VLAN20-GW SERVERS\n172.26.20.1/24\nDHCP 20.100–20.254"]
+        V20["VLAN20-SERVERS\n172.26.20.1/24\nDHCP 20.100–20.254"]
         V30["VLAN30-USERS\n172.26.30.1/24\nDHCP 30.100–30.254"]
         LAG["LAG-SWITCH-V2\nbalance-xor\nslaves ether7–10\ntagged trunk 10,20,30"]
         E2["ether2/3 access\nPVID 10 untagged"]
@@ -620,18 +640,18 @@ flowchart TB
     end
 
     subgraph Hosts["Key hosts"]
-        WEB["Webserver / services\n172.26.20.254\nDNS: server, registry,\nperiodico, impresora"]
-        FED["Fedora Server\n172.26.20.250"]
-        LEG["Legacy / PXE path\n172.26.32.250 next-server\nleases e.g. .130 .240"]
+        WEB["Envoy Public Gateway\n172.26.20.37\nWAN publish target"]
+        SRV["Server\n172.26.20.249 (DNS record)\nDNS: server, registry,\nperiodico, impresora"]
+        LEG["Legacy / PXE path\n172.26.32.250 next-server\nleases e.g. .240"]
     end
 
     A4 --> T --> UA
     LAG --> SW
     SW20 --> WEB
-    SW20 --> FED
+    SW20 --> SRV
     BL -.-> LEG
 
-    DIGI -->|"dst-nat WAN TCP 443,4000\n→ 172.26.20.254:443"| WEB
+    DIGI -->|"dst-nat WAN TCP 443,4000\n→ 172.26.20.37:443"| WEB
     A -->|"static routes via 172.26.40.2"| V10
     A -->|"static routes via 172.26.40.2"| V20
     A -->|"static routes via 172.26.40.2"| V30
@@ -647,7 +667,7 @@ flowchart TB
     class I,ONT,DIGI edge;
     class A,B,ETHB,A4,UA,BL router;
     class V10,V20,V30,LAN0,T net;
-    class WEB,FED,LEG,PI host;
+    class WEB,SRV,LEG,PI host;
     class SW,SW10,SW20,SW30 switch;
     class LAG,E2,E5 lag;
 ```
@@ -660,14 +680,14 @@ flowchart TB
 | Transit A↔B | `172.26.40.0/30` | A `ether4` / B `UPLINK-A` | Point-to-point |
 | Legacy LAN | `172.26.32.0/24` | Backend `172.26.32.1` on `BRIDGE-LAN` | DHCP + PXE next-server `172.26.32.250` |
 | VLAN10 MGMT | `172.26.10.0/24` | Backend `172.26.10.1` on `VLAN10-MGMT` | Switch MGMT at `.250` |
-| VLAN20 SERVERS | `172.26.20.0/24` | Backend `172.26.20.1` on `VLAN20-GW` | Webserver `.254`, Fedora `.250` |
+| VLAN20 SERVERS | `172.26.20.0/24` | Backend `172.26.20.1` on `VLAN20-SERVERS` | Envoy Public Gateway `.37`, server `.249` |
 | VLAN30 USERS | `172.26.30.0/24` | Backend `172.26.30.1` on `VLAN30-USERS` | — |
 
 ### Key operational notes (from latest exports)
 
 - **NAT boundary**: ISP does single `srcnat masquerade` on `Digi` (PPPoE). Backend still has `srcnat masquerade out-interface=UPLINK-A` enabled → **double NAT today** (tracked in Pending).
-- **WAN publish**: ISP `dst-nat` on `Digi` forwards `TCP 443,4000` → `172.26.20.254:443` (VLAN20 webserver). Legacy `dst-nat` to `172.26.40.2` and `172.26.32.250` are **disabled**.
-- **Backend LAG**: `LAG-SWITCH-V2` (`balance-xor`, `layer-2-and-3` hash) on `ether7–10`; trunk carries VLANs 10,20,30 tagged.
+- **WAN publish**: ISP `dst-nat` on `Digi` forwards `TCP 443,4000` → `172.26.20.37:443` (Envoy Public Gateway). Legacy `dst-nat` to `172.26.40.2` and `172.26.32.250` are **disabled**.
+- **Backend LAG**: `LAG-SWITCH-V2` (`balance-xor`, default transmit hash) on `ether7–10`; trunk carries VLANs 10,20,30 tagged.
 - **Bridge VLAN filtering**: `BRIDGE-LAN` has `vlan-filtering=yes`; tagged members include `BRIDGE-LAN` (CPU) and `LAG-SWITCH-V2`; access ports `ether2/3` PVID 10, `ether5` PVID 20.
 - **ISP static routes**: Five routes to `172.26.10/20/30/32/50.0/24` via `172.26.40.2`.
 - **Backend firewall**: Accept rules for ISP (`172.26.0.0/16`) → VLAN20/VLAN30 via `UPLINK-A`; inter-VLAN allows between legacy/VLAN10/VLAN20; default-drop rules are **disabled** (tracked in Pending).
@@ -697,18 +717,18 @@ Source and rendering instructions live in [`docs/topology/`](docs/topology/READM
 Edge styles:
 - **Solid arrows** = physical / L2-L3 links.
 - **Dashed violet** = dual-homed host (same physical machine: VLAN20 service NIC + VLAN10 KVM-mgmt NIC).
-- **Dashed pink** = WAN dst-nat publish (`443,4000` → `172.26.20.249:443`).
+- **Dashed pink** = WAN dst-nat publish (`443,4000`). The diagram still shows the old target `172.26.20.249`; the live target is `172.26.20.37`.
 - **Dashed green** = ISP static routes to rack networks via `172.26.40.2`.
 
 ### Notes
 
 - **Dual-homed hosts**: `server` / `k8s1` / `k8s2` / `k8s3` each have a VLAN20
   (services) and a VLAN10 (KVM management) interface on the same physical machine.
-- **WAN publish**: ISP `dst-nat` forwards WAN TCP `443,4000` → `172.26.20.249:443`
-  (the `server` host on VLAN20). Legacy `dst-nat` to `172.26.32.250` is disabled.
-- **LAG**: `LAG-SWITCH-V2` (`balance-xor`, `layer-2-and-3` hash) on `ether7-10`
+- **WAN publish**: ISP `dst-nat` forwards WAN TCP `443,4000` → `172.26.20.37:443`
+  (Envoy Public Gateway on VLAN20). Legacy `dst-nat` to `172.26.32.250` is disabled.
+- **LAG**: `LAG-SWITCH-V2` (`balance-xor`, default transmit hash) on `ether7-10`
   connects backend router to switch, carrying VLANs 10/20/30 tagged.
-- **Static routes**: ISP holds four routes to `172.26.10/20/30/32.0/24` via `172.26.40.2`.
+- **Static routes**: ISP holds five routes to `172.26.10/20/30/32/50.0/24` via `172.26.40.2`.
 - **Legacy LAN** (`172.26.32.0/24`): still active on `BRIDGE-LAN`; migration to
   VLANs is tracked in the Pending checklist.
 
