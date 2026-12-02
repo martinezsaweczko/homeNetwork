@@ -42,7 +42,7 @@ Pending:
 
 ## Live Topology Snapshot (Latest Router Exports)
 
-Source: `config/sanitized/*-20261201-223634.sanitized.rsc`
+Source: `config/sanitized/*-20261202-195039.sanitized.rsc`
 
 ```mermaid
 flowchart TB
@@ -305,6 +305,15 @@ flowchart TD
 - **Backend:** No configuration changes.
 - The backup script now masks `client-id` values, which contain MAC addresses.
 
+### 2026-12-02 19:50:39 (local time)
+**File:** `isp-20261202-195039.sanitized.rsc` / `backend-20261202-195039.sanitized.rsc`
+
+**Changes since 2026-12-01 22:36:34:**
+- **ISP:** NordVPN automatic mode added: script and scheduler `nordvpn-auto`, which follow hayahora.futbol (Digi list). See [Automatic mode](#automatic-mode-follow-hayahorafutbol-added-2026-12-02).
+- **ISP:** NordVPN was **on** at backup time (interface enabled, sticker rules enabled by `nordvpn-sync`).
+- **ISP:** The Apple TV entry (`172.26.0.35`) in `nordvpn-clients` is **disabled**, so only the laptop uses NordVPN for now. This was changed by hand on the router, not by the automation.
+- **Backend:** No configuration changes.
+
 ---
 
 ## WireGuard VPN
@@ -459,7 +468,57 @@ flowchart LR
     G --> I
 ```
 
+### Automatic mode: follow hayahora.futbol (added 2026-12-02)
+
+During football matches, LaLiga makes Spanish providers block shared Cloudflare addresses. That also breaks unrelated sites and streams. The website [hayahora.futbol](https://hayahora.futbol/) answers the question "is there football (blocking) right now?" with **Sí** or **No**.
+
+Since 2026-12-02 the router **switches NordVPN by itself** using that answer:
+
+| hayahora.futbol says | What the router does |
+|----------------------|----------------------|
+| **Sí** (Digi is blocking) | Turns NordVPN **on**, within 2 minutes |
+| **No** twice in a row | Turns NordVPN **off**, about 4 minutes after the blocking ends |
+| Site does not answer | Changes **nothing**, writes a warning in the log |
+
+How it reads the answer: the web page itself draws "Sí/No" with JavaScript, which a router cannot run. The same site publishes a plain text file per provider. The router reads the **Digi** one:
+
+```
+https://hayahora.futbol/estado/blocked-digi.txt
+```
+
+- **It lists IP addresses** (for example `104.16.93.114`, one per line) while Digi is blocking them. That means **Sí**.
+- **It is empty** when nothing is blocked. That means **No**.
+
+The site is not behind Cloudflare, so the blocking cannot stop the router from reading it.
+
+Two pieces do the work (details in [The scripts](#the-scripts)):
+
+- the **scheduler** `nordvpn-auto` runs every 2 minutes, and again after every reboot;
+- the **script** `nordvpn-auto` reads the file and presses the same on/off buttons as `nordvpn-on` / `nordvpn-off`. Moving the laptop and Apple TV between NordVPN and Digi is still done by `nordvpn-sync`, unchanged.
+
+```mermaid
+flowchart LR
+    S["Scheduler<br/>every 2 min"] --> A["nordvpn-auto<br/>reads blocked-digi.txt"]
+    A -->|"addresses listed (Sí)"| ON["nordvpn-on"]
+    A -->|"empty twice (No)"| OFF["nordvpn-off"]
+    A -->|"site down"| N["no change"]
+    ON --> Y["nordvpn-sync moves<br/>laptop + Apple TV"]
+    OFF --> Y
+```
+
+**The scheduler is the master switch:**
+
+| You want | Command |
+|----------|---------|
+| Automatic mode (default) | `/system scheduler enable nordvpn-auto` |
+| Control it by hand | `/system scheduler disable nordvpn-auto`, then use `nordvpn-on` / `nordvpn-off` |
+| See what it did | `/log print where message~"nordvpn-auto:"` |
+
+While automatic mode is on, a manual switch is undone at the next check (at most 2 minutes later). So disable the scheduler first if you want to decide yourself.
+
 ### Everyday use
+
+With [automatic mode](#automatic-mode-follow-hayahorafutbol-added-2026-12-02) on, nothing needs to be done. To switch by hand, first disable the `nordvpn-auto` scheduler, then:
 
 1. **Stop the video** that is playing.
 2. Turn the VPN on or off, either way:
@@ -691,6 +750,14 @@ See [The scripts](#the-scripts) below, then schedule the automatic one:
 
 *Why:* a timer that runs the sync script every 3 seconds.
 
+For automatic mode (added later, on 2026-12-02), create the `nordvpn-auto` script shown below and its timer:
+
+```rsc
+/system scheduler add name=nordvpn-auto interval=2m start-time=startup policy=read,write,test on-event="/system script run nordvpn-auto" comment="NordVPN: check hayahora.futbol every 2 minutes"
+```
+
+*Why:* checks hayahora.futbol every 2 minutes. `start-time=startup` makes it also run when the router boots.
+
 ### The scripts
 
 The scripts live **on the router** (*System → Scripts*) and can be recreated with the commands below.
@@ -741,6 +808,55 @@ Line by line:
 | `:log info` | Leaves a note in the router's log. |
 
 When nothing has changed, neither block runs.
+
+#### `nordvpn-auto`: follow hayahora.futbol
+
+```rsc
+/system script add name=nordvpn-auto policy=read,write,test comment="NordVPN: follow hayahora.futbol (Digi list)" source={
+:global nordAutoNoCount
+:if ([:typeof $nordAutoNoCount] != "num") do={ :set nordAutoNoCount 0 }
+:local answer ""
+:do {
+  :local r [/tool fetch url="https://hayahora.futbol/estado/blocked-digi.txt" output=user as-value]
+  :if (($r->"status") = "finished") do={
+    :if ([:typeof [:find ($r->"data") "."]] = "num") do={ :set answer "si" } else={ :set answer "no" }
+  }
+} on-error={ :log warning "nordvpn-auto: hayahora.futbol not reachable, no change" }
+:local vpnOn (![/interface get [find where name="nordvpn"] disabled])
+:if ($answer = "si") do={
+  :set nordAutoNoCount 0
+  :if (!$vpnOn) do={
+    /system script run nordvpn-on
+    :log info "nordvpn-auto: hayahora says SI (Digi blocking) -> NordVPN ON"
+  }
+}
+:if ($answer = "no") do={
+  :set nordAutoNoCount ($nordAutoNoCount + 1)
+  :if ($vpnOn and $nordAutoNoCount >= 2) do={
+    /system script run nordvpn-off
+    :log info "nordvpn-auto: hayahora says NO twice -> NordVPN OFF"
+  }
+}
+}
+```
+
+Line by line:
+
+| Part | In plain words |
+|------|----------------|
+| `:global nordAutoNoCount` | A counter the router remembers between runs: "how many **No** answers in a row?" It starts at 0 again after a reboot. |
+| `:if ([:typeof ...] != "num") ... 0` | The first time, the counter does not exist yet, so it is set to 0. |
+| `:local answer ""` | The answer starts **empty**, which means "don't know". |
+| `:do { ... } on-error={ ... }` | "Try this. If it fails (no internet, site down, page missing), write a warning and carry on." The answer then stays empty and **nothing is switched**. |
+| `/tool fetch url=... output=user as-value` | Download the Digi list and keep it in memory (`$r`) instead of saving a file. |
+| `($r->"status") = "finished"` | Only trust the result if the download finished. |
+| `:find ($r->"data") "."` | Search the downloaded text for a **dot**. Every IP address has dots. If one is found, `:find` gives its position (a number, for example `3`). If not, it gives **nothing**. |
+| `[:typeof ...] = "num"` | Check only the *kind* of answer: a number means "a dot was found", so at least one address is listed → **si**; nothing → **no**. Looking for a dot, rather than checking whether the file is empty, avoids answering Sí because of an invisible line break. |
+| `:local vpnOn (![... disabled])` | "Is the `nordvpn` interface switched on?" (`!` means *not*, so "not disabled" = on). |
+| `:if ($answer = "si")` | **Blocking:** reset the No-counter. If the VPN is off, run `nordvpn-on` and write it in the log. If it is already on, do nothing. |
+| `:if ($answer = "no")` | **No blocking:** add 1 to the counter. Only when it reaches **2** (two checks, about 4 minutes) and the VPN is on, run `nordvpn-off`. This avoids switching on and off around the end of a match. |
+
+If the answer is empty (site not reachable), neither block runs.
 
 #### `scripts/backup_mikrotik_configs.py`: backup
 
@@ -811,6 +927,16 @@ Three parts work together:
     /ip firewall address-list remove [find where list="via-nordvpn" and !dynamic]
     ```
 
+11. **Automatic mode (2026-12-02):** checked what hayahora.futbol publishes and found the per-provider text files. Saved a full copy of the configuration, then tested on the router, without switching anything, that it can download the Digi file over HTTPS and decide correctly:
+
+    | Test | Result |
+    |------|--------|
+    | Digi list (blocking active at the time) | si |
+    | Movistar list (empty at the time) | no |
+    | An address that does not exist | error caught, no change |
+
+    Then added the `nordvpn-auto` script and scheduler (copied with `scp`, loaded with `/import`, file deleted). The first run read Sí with the VPN already on and correctly did nothing. The scheduler was confirmed running on its own every 2 minutes.
+
 All temporary test rules and timers were removed.
 
 ### Common changes
@@ -849,7 +975,9 @@ for s in json.load(sys.stdin):
 | A channel does not start after switching | Wait 2–3 minutes and retry: the provider may still be counting the old stream. Next time, stop the video first. |
 | No internet with the VPN on | The NordVPN server may be down. Run `nordvpn-off`, then change server. |
 | A site or app refuses to play | It may block VPNs or be limited to Spain. Switch off, or try another server. |
-| A device still uses Digi | Close and reopen its apps, and check that its IP is in `nordvpn-clients`. |
+| A device still uses Digi | Close and reopen its apps, and check that its IP is in `nordvpn-clients` and that the entry is not disabled. |
+| The VPN switches by itself | Automatic mode is on. Disable the `nordvpn-auto` scheduler to control it by hand. |
+| Automatic mode does nothing | Look for `nordvpn-auto:` warnings in the log. The router may not reach hayahora.futbol. |
 
 Useful checks in the router terminal:
 
@@ -859,6 +987,8 @@ Useful checks in the router terminal:
 /ip firewall mangle print stats where comment~"NordVPN"
 /ip firewall connection print where reply-dst-address~"^10.5.0.2"
 /log print where message~"nordvpn-sync"
+/log print where message~"nordvpn-auto"
+/system scheduler print where name~"nordvpn"
 ```
 
 ### Known limits
@@ -866,14 +996,16 @@ Useful checks in the router terminal:
 - **No kill switch:** with the VPN off, traffic uses Digi.
 - **It follows the switch, not NordVPN's health:** if the server fails while the VPN is on, the listed devices lose internet until it is switched off.
 - **IPv4 only**, and name lookups (DNS) still go through the home router.
-- **Not yet verified:** the Apple TV's traffic through the tunnel, and switching on after the IPTV filter was removed. The VPN was off during both changes.
+- **Not yet verified:** the Apple TV's traffic through the tunnel (as of the 2026-12-02 backup its entry in `nordvpn-clients` is **disabled**, so it currently uses Digi), and switching on after the IPTV filter was removed. The VPN was off during both changes.
+- **Automatic mode depends on hayahora.futbol:** if the site stops publishing or changes the file's address or format, the VPN stays as it is. Switching **off** automatically has not been seen live yet: blocking was active when it was installed.
+- **Up to about 2 minutes of delay** before switching on, and about 4 before switching off.
 
 ### Removing everything
 
-Save a backup first. `nordvpn-sync` must go before the rules it uses:
+Save a backup first. The timers must go before the scripts and rules they use:
 
 ```rsc
-/system scheduler remove [find where name="nordvpn-sync"]
+/system scheduler remove [find where name="nordvpn-auto" or name="nordvpn-sync"]
 /system script remove [find where name~"^nordvpn-"]
 /interface wireguard disable [find where name="nordvpn"]
 /ip firewall mangle remove [find where comment~"^NordVPN"]
@@ -1059,7 +1191,7 @@ Then continue from the Pending checklist.
 
 ## Live Topology Snapshot (Latest Router Exports)
 
-Source: `config/sanitized/*-20261201-223634.sanitized.rsc`
+Source: `config/sanitized/*-20261202-195039.sanitized.rsc`
 
 ```mermaid
 flowchart TB
