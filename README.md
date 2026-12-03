@@ -42,7 +42,7 @@ Pending:
 
 ## Live Topology Snapshot (Latest Router Exports)
 
-Source: `config/sanitized/*-20261202-195039.sanitized.rsc`
+Source: `config/sanitized/*-20261203-081518.sanitized.rsc`
 
 ```mermaid
 flowchart TB
@@ -314,6 +314,15 @@ flowchart TD
 - **ISP:** The Apple TV entry (`172.26.0.35`) in `nordvpn-clients` is **disabled**, so only the laptop uses NordVPN for now. This was changed by hand on the router, not by the automation.
 - **Backend:** No configuration changes.
 
+### 2026-12-03 08:15:18 (local time)
+**File:** `isp-20261203-081518.sanitized.rsc` / `backend-20261203-081518.sanitized.rsc`
+
+**Changes since 2026-12-02 19:50:39:**
+- **ISP:** `nordvpn-auto` script fixed: it no longer keeps a counter between runs, and instead asks hayahora.futbol twice, 60 seconds apart, before switching off. See [Why the first version never switched off](#why-the-first-version-never-switched-off).
+- **ISP:** Firewall rule "Log dropped WAN forward traffic" (`action=log`, prefix `WAN_FWD_DROP:`) removed; it flooded the router log.
+- **ISP:** NordVPN was **off** at backup time (switched off automatically, sticker rules disabled by `nordvpn-sync`). The Apple TV entry in `nordvpn-clients` is still disabled.
+- **Backend:** No configuration changes.
+
 ---
 
 ## WireGuard VPN
@@ -477,7 +486,7 @@ Since 2026-12-02 the router **switches NordVPN by itself** using that answer:
 | hayahora.futbol says | What the router does |
 |----------------------|----------------------|
 | **Sí** (Digi is blocking) | Turns NordVPN **on**, within 2 minutes |
-| **No** twice in a row | Turns NordVPN **off**, about 4 minutes after the blocking ends |
+| **No** twice, 60 seconds apart | Turns NordVPN **off**, within about 3 minutes after the blocking ends |
 | Site does not answer | Changes **nothing**, writes a warning in the log |
 
 How it reads the answer: the web page itself draws "Sí/No" with JavaScript, which a router cannot run. The same site publishes a plain text file per provider. The router reads the **Digi** one:
@@ -811,28 +820,29 @@ When nothing has changed, neither block runs.
 
 #### `nordvpn-auto`: follow hayahora.futbol
 
+Current version (fixed on 2026-12-03, see [the bug below](#why-the-first-version-never-switched-off)):
+
 ```rsc
 /system script add name=nordvpn-auto policy=read,write,test comment="NordVPN: follow hayahora.futbol (Digi list)" source={
-:global nordAutoNoCount
-:if ([:typeof $nordAutoNoCount] != "num") do={ :set nordAutoNoCount 0 }
-:local answer ""
-:do {
-  :local r [/tool fetch url="https://hayahora.futbol/estado/blocked-digi.txt" output=user as-value]
-  :if (($r->"status") = "finished") do={
-    :if ([:typeof [:find ($r->"data") "."]] = "num") do={ :set answer "si" } else={ :set answer "no" }
-  }
-} on-error={ :log warning "nordvpn-auto: hayahora.futbol not reachable, no change" }
-:local vpnOn (![/interface get [find where name="nordvpn"] disabled])
-:if ($answer = "si") do={
-  :set nordAutoNoCount 0
-  :if (!$vpnOn) do={
-    /system script run nordvpn-on
-    :log info "nordvpn-auto: hayahora says SI (Digi blocking) -> NordVPN ON"
-  }
+:local ask do={
+  :local a ""
+  :do {
+    :local r [/tool fetch url="https://hayahora.futbol/estado/blocked-digi.txt" output=user as-value]
+    :if (($r->"status") = "finished") do={
+      :if ([:typeof [:find ($r->"data") "."]] = "num") do={ :set a "si" } else={ :set a "no" }
+    }
+  } on-error={ :log warning "nordvpn-auto: hayahora.futbol not reachable, no change" }
+  :return $a
 }
-:if ($answer = "no") do={
-  :set nordAutoNoCount ($nordAutoNoCount + 1)
-  :if ($vpnOn and $nordAutoNoCount >= 2) do={
+:local vpnOn (![/interface get [find where name="nordvpn"] disabled])
+:local answer [$ask]
+:if ($answer = "si" and !$vpnOn) do={
+  /system script run nordvpn-on
+  :log info "nordvpn-auto: hayahora says SI (Digi blocking) -> NordVPN ON"
+}
+:if ($answer = "no" and $vpnOn) do={
+  :delay 60s
+  :if ([$ask] = "no") do={
     /system script run nordvpn-off
     :log info "nordvpn-auto: hayahora says NO twice -> NordVPN OFF"
   }
@@ -844,19 +854,28 @@ Line by line:
 
 | Part | In plain words |
 |------|----------------|
-| `:global nordAutoNoCount` | A counter the router remembers between runs: "how many **No** answers in a row?" It starts at 0 again after a reboot. |
-| `:if ([:typeof ...] != "num") ... 0` | The first time, the counter does not exist yet, so it is set to 0. |
-| `:local answer ""` | The answer starts **empty**, which means "don't know". |
+| `:local ask do={ ... }` | Defines a small helper called `ask`: "go to hayahora.futbol and come back with **si**, **no**, or empty (don't know)". The script can then ask twice without repeating the code. |
+| `:local a ""` | The answer starts **empty**, which means "don't know". |
 | `:do { ... } on-error={ ... }` | "Try this. If it fails (no internet, site down, page missing), write a warning and carry on." The answer then stays empty and **nothing is switched**. |
 | `/tool fetch url=... output=user as-value` | Download the Digi list and keep it in memory (`$r`) instead of saving a file. |
 | `($r->"status") = "finished"` | Only trust the result if the download finished. |
 | `:find ($r->"data") "."` | Search the downloaded text for a **dot**. Every IP address has dots. If one is found, `:find` gives its position (a number, for example `3`). If not, it gives **nothing**. |
 | `[:typeof ...] = "num"` | Check only the *kind* of answer: a number means "a dot was found", so at least one address is listed → **si**; nothing → **no**. Looking for a dot, rather than checking whether the file is empty, avoids answering Sí because of an invisible line break. |
+| `:return $a` | The helper hands its answer back. |
 | `:local vpnOn (![... disabled])` | "Is the `nordvpn` interface switched on?" (`!` means *not*, so "not disabled" = on). |
-| `:if ($answer = "si")` | **Blocking:** reset the No-counter. If the VPN is off, run `nordvpn-on` and write it in the log. If it is already on, do nothing. |
-| `:if ($answer = "no")` | **No blocking:** add 1 to the counter. Only when it reaches **2** (two checks, about 4 minutes) and the VPN is on, run `nordvpn-off`. This avoids switching on and off around the end of a match. |
+| `:local answer [$ask]` | Ask the site once. |
+| `:if ($answer = "si" and !$vpnOn)` | **Blocking and VPN off:** run `nordvpn-on` and write it in the log. |
+| `:if ($answer = "no" and $vpnOn)` | **No blocking but VPN on:** wait **60 seconds** (`:delay 60s`) and ask again. Only if the second answer is also **no**, run `nordvpn-off`. This avoids switching off because of one odd answer around the end of a match. |
 
-If the answer is empty (site not reachable), neither block runs.
+In every other case (VPN already right, or site not reachable) nothing happens.
+
+#### Why the first version never switched off
+
+The first version (2026-12-02) kept a **counter** of "No" answers between runs (`:global nordAutoNoCount`) and switched off when it reached 2. Run by hand over SSH it worked, but **when the scheduler runs a script on this router, it forgets its variables after every run**. So each run counted one "No", forgot it, and never reached 2. The night after it was installed, the blocking ended at 00:40 but the VPN stayed on until the fix the next morning.
+
+This was found with small temporary test scripts run by the scheduler: the download worked, but the counter was always empty. The fix asks twice **within the same run**, 60 seconds apart, so nothing needs to be remembered. Right after the fix, the router switched NordVPN off by itself, as expected.
+
+**Lesson:** on this router, scheduled scripts must not rely on `:global` variables to remember things between runs.
 
 #### `scripts/backup_mikrotik_configs.py`: backup
 
@@ -936,6 +955,11 @@ Three parts work together:
     | An address that does not exist | error caught, no change |
 
     Then added the `nordvpn-auto` script and scheduler (copied with `scp`, loaded with `/import`, file deleted). The first run read Sí with the VPN already on and correctly did nothing. The scheduler was confirmed running on its own every 2 minutes.
+12. **Fixed automatic switch-off (2026-12-03):** the VPN had stayed on all night after the blocking ended. Cause and fix are explained in [Why the first version never switched off](#why-the-first-version-never-switched-off). The script's text was replaced with `/system script set [find name="nordvpn-auto"] source={...}`; the timer was not changed. The router then switched NordVPN off by itself.
+13. **Removed the firewall rule "Log dropped WAN forward traffic" (2026-12-03).** Despite its name it did not drop anything: it wrote one line in the router log for almost every new connection passing through the router, so the log (kept in memory, about 1000 lines) was overwritten within minutes and real messages were lost. That is why the bug in point 12 left no trace.
+    ```rsc
+    /ip firewall filter remove [find where comment="Log dropped WAN forward traffic"]
+    ```
 
 All temporary test rules and timers were removed.
 
@@ -997,8 +1021,8 @@ Useful checks in the router terminal:
 - **It follows the switch, not NordVPN's health:** if the server fails while the VPN is on, the listed devices lose internet until it is switched off.
 - **IPv4 only**, and name lookups (DNS) still go through the home router.
 - **Not yet verified:** the Apple TV's traffic through the tunnel (as of the 2026-12-02 backup its entry in `nordvpn-clients` is **disabled**, so it currently uses Digi), and switching on after the IPTV filter was removed. The VPN was off during both changes.
-- **Automatic mode depends on hayahora.futbol:** if the site stops publishing or changes the file's address or format, the VPN stays as it is. Switching **off** automatically has not been seen live yet: blocking was active when it was installed.
-- **Up to about 2 minutes of delay** before switching on, and about 4 before switching off.
+- **Automatic mode depends on hayahora.futbol:** if the site stops publishing or changes the file's address or format, the VPN stays as it is. Automatic switch-off was seen working on 2026-12-03; automatic switch-on with the fixed script has not been seen live yet.
+- **Up to about 2 minutes of delay** before switching on, and about 3 before switching off.
 
 ### Removing everything
 
@@ -1191,7 +1215,7 @@ Then continue from the Pending checklist.
 
 ## Live Topology Snapshot (Latest Router Exports)
 
-Source: `config/sanitized/*-20261202-195039.sanitized.rsc`
+Source: `config/sanitized/*-20261203-081518.sanitized.rsc`
 
 ```mermaid
 flowchart TB
