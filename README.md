@@ -42,7 +42,7 @@ Pending:
 
 ## Live Topology Snapshot (Latest Router Exports)
 
-Source: `config/sanitized/*-20261203-081518.sanitized.rsc`
+Source: `config/sanitized/*-20261205-201631.sanitized.rsc`
 
 ```mermaid
 flowchart TB
@@ -323,6 +323,15 @@ flowchart TD
 - **ISP:** NordVPN was **off** at backup time (switched off automatically, sticker rules disabled by `nordvpn-sync`). The Apple TV entry in `nordvpn-clients` is still disabled.
 - **Backend:** No configuration changes.
 
+### 2026-12-05 20:16:31 (local time)
+**File:** `isp-20261205-201631.sanitized.rsc` / `backend-20261205-201631.sanitized.rsc`
+
+**Changes since 2026-12-03 08:15:18:**
+- **ISP:** WhatsApp notifications added: new script `nordvpn-notify`, started in the background by `nordvpn-sync` when the tunnel goes up or down. See [`nordvpn-notify`](#nordvpn-notify-whatsapp-message).
+- **ISP:** NordVPN was **on** at backup time (switched on automatically at 18:13 by `nordvpn-auto`). The Apple TV entry in `nordvpn-clients` is still disabled.
+- **Backend:** No configuration changes.
+- The backup script now masks phone numbers (`__REDACTED_PHONE__`).
+
 ---
 
 ## WireGuard VPN
@@ -524,6 +533,10 @@ flowchart LR
 | See what it did | `/log print where message~"nordvpn-auto:"` |
 
 While automatic mode is on, a manual switch is undone at the next check (at most 2 minutes later). So disable the scheduler first if you want to decide yourself.
+
+### WhatsApp notifications
+
+Since 2026-12-05, every time NordVPN connects or disconnects (automatically or by hand) the router sends a WhatsApp message through the home bot: **🔒 conectado** (only after the server has really answered), **🔓 desconectado**, or **⚠️ activado, pero el servidor no responde**. See [`nordvpn-notify`](#nordvpn-notify-whatsapp-message).
 
 ### Everyday use
 
@@ -796,11 +809,13 @@ Closes the tunnel door.
 :if ($up and $off) do={
   /ip firewall mangle enable [find where comment="NordVPN: mark laptop connections" or comment="NordVPN: route marked connections"]
   :log info "nordvpn-sync: tunnel up, new connections via NordVPN"
+  :execute script={ :local f [:parse [/system script get nordvpn-notify source]]; $f state="up" }
 }
 :if ((!$up) and (!$off)) do={
   /ip firewall mangle disable [find where comment="NordVPN: mark laptop connections" or comment="NordVPN: route marked connections"]
   :foreach c in=[/ip firewall connection find where reply-dst-address~"^10.5.0.2" or connection-mark="nordall"] do={ :do { /ip firewall connection remove $c } on-error={} }
   :log info "nordvpn-sync: tunnel down, laptop via Digi"
+  :execute script={ :local f [:parse [/system script get nordvpn-notify source]]; $f state="down" }
 }
 }
 ```
@@ -815,6 +830,7 @@ Line by line:
 | `:if ((!$up) and (!$off))` | **Just turned off:** disable the sticker rules and forget the tunnel's connections, so apps reconnect through Digi instead of hanging. |
 | `on-error={}` | If a connection has already gone, carry on. |
 | `:log info` | Leaves a note in the router's log. |
+| `:execute script={ ... }` | Added 2026-12-05. Starts [`nordvpn-notify`](#nordvpn-notify-whatsapp-message) **in the background** with `state="up"` or `state="down"`, so a slow or offline WhatsApp bot can never delay the switch. |
 
 When nothing has changed, neither block runs.
 
@@ -877,9 +893,110 @@ This was found with small temporary test scripts run by the scheduler: the downl
 
 **Lesson:** on this router, scheduled scripts must not rely on `:global` variables to remember things between runs.
 
+#### `nordvpn-notify`: WhatsApp message
+
+Added on 2026-12-05. `nordvpn-sync` starts it every time the tunnel goes up or down: automatically, by hand, or after a reboot. It sends a message through the home WhatsApp bot (`whatsappbot.martinez-saweczko.es`, which the router reaches inside the house at `172.26.20.34`).
+
+The messages look like this:
+
+```
+🔒 NordVPN conectado
+Servidor: Zurich (ch476)
+El portátil sale ahora a internet por Zurich.
+05/12/2026 18:13
+```
+```
+🔓 NordVPN desconectado
+El portátil vuelve a salir por Digi.
+06/12/2026 00:41
+```
+```
+⚠️ NordVPN activado, pero el servidor Zurich (ch476) no responde.
+El portátil no tiene internet hasta que se apague la VPN o se cambie de servidor.
+05/12/2026 18:13
+```
+
+The server name and city come from the peer (`nord-ch476`, comment "... (Zurich)"), so they follow a server change. The devices come from the **enabled** entries of `nordvpn-clients` ("laptop" is written as "el portátil", other comments as they are), so re-enabling the Apple TV gives "El portátil y el Apple TV salen ...".
+
+The phone number is written here as `<PHONE_NUMBER>`; the backup script masks it.
+
+```rsc
+/system script add name=nordvpn-notify policy=read,write,test comment="NordVPN: WhatsApp message on connect/disconnect" source={
+:local phone "<PHONE_NUMBER>"
+:local url "https://whatsappbot.martinez-saweczko.es/api/v1/notifications"
+:local d [/system clock get date]
+:local stamp ([:pick $d 8 10] . "/" . [:pick $d 5 7] . "/" . [:pick $d 0 4] . " " . [:pick [/system clock get time] 0 5])
+:local who ""
+:local n 0
+:foreach i in=[/ip firewall address-list find where list="nordvpn-clients" and disabled=no] do={
+  :local c [/ip firewall address-list get $i comment]
+  :local name $c
+  :if ([:typeof [:find $c ": "]] = "num") do={ :set name [:pick $c ([:find $c ": "] + 2) [:len $c]] }
+  :if ($name = "laptop") do={ :set name "port\\u00e1til" }
+  :if ($n = 0) do={ :set who ("El " . $name) } else={ :set who ($who . " y el " . $name) }
+  :set n ($n + 1)
+}
+:if ($n = 0) do={ :set who "Ning\\u00fan dispositivo" }
+:local p [/interface wireguard peers find where interface="nordvpn"]
+:local pc [/interface wireguard peers get $p comment]
+:local city [:pick $pc ([:find $pc "("] + 1) [:find $pc ")"]]
+:local srv [:pick [/interface wireguard peers get $p name] 5 99]
+:local msg ""
+:if ($state = "up") do={
+  :local ok false
+  :for i from=1 to=20 do={
+    :if (!$ok) do={
+      :local hs [/interface wireguard peers get $p last-handshake]
+      :if ([:typeof $hs] = "time" and $hs < 3m) do={ :set ok true } else={ :delay 1s }
+    }
+  }
+  :local verb "sale"
+  :if ($n > 1) do={ :set verb "salen" }
+  :if ($ok) do={
+    :set msg ("\\ud83d\\udd12 NordVPN conectado\\nServidor: " . $city . " (" . $srv . ")\\n" . $who . " " . $verb . " ahora a internet por " . $city . ".\\n" . $stamp)
+  } else={
+    :set msg ("\\u26a0\\ufe0f NordVPN activado, pero el servidor " . $city . " (" . $srv . ") no responde.\\n" . $who . " no tiene internet hasta que se apague la VPN o se cambie de servidor.\\n" . $stamp)
+  }
+}
+:if ($state = "down") do={
+  :local verb "vuelve"
+  :if ($n > 1) do={ :set verb "vuelven" }
+  :set msg ("\\ud83d\\udd13 NordVPN desconectado\\n" . $who . " " . $verb . " a salir por Digi.\\n" . $stamp)
+}
+:if ([:len $msg] > 0) do={
+  :local body ("{\"message\":\"" . $msg . "\",\"recipient\":\"" . $phone . "\"}")
+  :onerror e in={
+    /tool fetch url=$url http-method=post http-header-field="Content-Type: application/json,accept: application/json" http-data=$body output=none
+    :log info ("nordvpn-notify: WhatsApp message sent (" . $state . ")")
+  } do={ :log warning ("nordvpn-notify: WhatsApp message not sent: " . $e) }
+}
+}
+```
+
+Part by part:
+
+| Part | In plain words |
+|------|----------------|
+| `:local phone`, `:local url` | Who gets the message and the bot's address (the same request as `curl -X POST .../api/v1/notifications` with `message` and `recipient`). |
+| `:local stamp ...` | Turns the router's date `2026-12-05` and time into `05/12/2026 18:13`. |
+| `:foreach ... nordvpn-clients ... disabled=no` | Goes through the devices that are **enabled** in the list and builds "El portátil y el Apple TV". The part after `NordVPN: ` in each comment is used as the name. |
+| `:local city`, `:local srv` | Takes "Zurich" from the peer's comment and "ch476" from its name `nord-ch476`. |
+| `$state` | The word `nordvpn-sync` passes in: `up` or `down`. |
+| `:for i from=1 to=20 ... last-handshake ... < 3m` | **"Is the server really answering?"** WireGuard renews its contact with the server (the *handshake*) about every 2 minutes. If there was contact in the last 3 minutes, the tunnel works. Waits up to 20 seconds for it. |
+| `:if ($ok)` | Server answered: "🔒 conectado". Otherwise: "⚠️ ... no responde", because the listed devices have no internet while the tunnel is on but dead. |
+| `\\u00e1`, `\\ud83d\\udd12`, `\\n` | Accents, emojis and line breaks written as JSON codes (`á`, 🔒, new line), so they arrive correctly from the router. |
+| `/tool fetch ... http-method=post ... http-data=$body` | Sends the message to the bot, like the `curl` command. |
+| `:onerror ... :log warning` | If the bot does not answer, writes "WhatsApp message not sent" in the router log. Nothing else is affected. |
+
+To send a test message by hand (it sends a real WhatsApp message):
+
+```rsc
+:execute script={ :local f [:parse [/system script get nordvpn-notify source]]; $f state="up" }
+```
+
 #### `scripts/backup_mikrotik_configs.py`: backup
 
-Runs on the computer, not on the router. It reads the configuration of both routers, saves the full version in `config/raw/` (private, never in git) and a version without passwords and keys in `config/sanitized/`.
+Runs on the computer, not on the router. It reads the configuration of both routers, saves the full version in `config/raw/` (private, never in git) and a version without passwords, keys, MAC addresses and phone numbers in `config/sanitized/`.
 
 ### How the router chooses NordVPN (on) or Digi (off)
 
@@ -960,6 +1077,7 @@ Three parts work together:
     ```rsc
     /ip firewall filter remove [find where comment="Log dropped WAN forward traffic"]
     ```
+14. **WhatsApp notifications (2026-12-05):** checked that the router reaches the bot over HTTPS (a harmless `GET`, answered "405 Method Not Allowed", so nothing was sent), then added `nordvpn-notify` and the two `:execute` lines in `nordvpn-sync`. The first test sent a wrong "⚠️ no responde" message: the check expected contact with the server within 30 seconds, but a working tunnel only renews it about every 2 minutes. The limit was changed to 3 minutes and a second test sent the correct "🔒 conectado" message. The backup script now masks phone numbers.
 
 All temporary test rules and timers were removed.
 
@@ -1021,8 +1139,9 @@ Useful checks in the router terminal:
 - **It follows the switch, not NordVPN's health:** if the server fails while the VPN is on, the listed devices lose internet until it is switched off.
 - **IPv4 only**, and name lookups (DNS) still go through the home router.
 - **Not yet verified:** the Apple TV's traffic through the tunnel (as of the 2026-12-02 backup its entry in `nordvpn-clients` is **disabled**, so it currently uses Digi), and switching on after the IPTV filter was removed. The VPN was off during both changes.
-- **Automatic mode depends on hayahora.futbol:** if the site stops publishing or changes the file's address or format, the VPN stays as it is. Automatic switch-off was seen working on 2026-12-03; automatic switch-on with the fixed script has not been seen live yet.
+- **Automatic mode depends on hayahora.futbol:** if the site stops publishing or changes the file's address or format, the VPN stays as it is. Automatic switch-off was seen working on 2026-12-03 and automatic switch-on on 2026-12-05 (18:13).
 - **Up to about 2 minutes of delay** before switching on, and about 3 before switching off.
+- **WhatsApp messages:** the "conectado" message was tested by hand; the messages sent by real switches (on and off) had not been seen yet when this was written. If the bot is down, the message is lost (only a warning in the router log). Switching the VPN off and on within 3 minutes could report "conectado" from the previous contact with the server.
 
 ### Removing everything
 
@@ -1215,7 +1334,7 @@ Then continue from the Pending checklist.
 
 ## Live Topology Snapshot (Latest Router Exports)
 
-Source: `config/sanitized/*-20261203-081518.sanitized.rsc`
+Source: `config/sanitized/*-20261205-201631.sanitized.rsc`
 
 ```mermaid
 flowchart TB

@@ -61,6 +61,8 @@ def sanitize_config(text: str) -> str:
         ),
         (re.compile(r"(?i)(#\s*serial number\s*=\s*).+"), r"\1__REDACTED__"),
         (re.compile(r'(?i)(url=)"[^"]+"'), r'\1"__REDACTED_URL__"'),
+        # International phone numbers (e.g. the WhatsApp recipient in scripts).
+        (re.compile(r"\+\d{8,15}\b"), "__REDACTED_PHONE__"),
     ]
 
     updated = text
